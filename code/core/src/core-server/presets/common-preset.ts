@@ -1,5 +1,6 @@
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 
 import type { Channel } from 'storybook/internal/channels';
 import {
@@ -72,7 +73,7 @@ import { initTelemetryChannel } from '../server-channel/telemetry-channel.ts';
 import { initializeChecklist } from '../utils/checklist.ts';
 import { defaultFavicon, defaultStaticDirs } from '../utils/constants.ts';
 import { initializeSaveStory } from '../utils/save-story/save-story.ts';
-import { parseStaticDir } from '../utils/server-statics.ts';
+import { mapStaticDir, parseStaticDir } from '../utils/server-statics.ts';
 import { type OptionsWithRequiredCache, initializeWhatsNew } from '../utils/whats-new.ts';
 import { getWsToken } from './wsToken.ts';
 
@@ -245,12 +246,12 @@ const babelPresetEnvMajor = getBabelPresetEnvMajor();
 export const features: PresetProperty<'features'> = async (existing, options) => ({
   ...existing,
   actions: true,
-  argTypeTargetsV7: true,
   babelRemoveBugfixes: babelPresetEnvMajor ? babelPresetEnvMajor >= 8 : false,
   backgrounds: true,
   componentsManifest: false,
+  experimentalChunkedPreviewRuntime: false,
+  experimentalLiveServerSnippets: true,
   controls: true,
-  disallowImplicitActionsInRenderV8: true,
   docgenServer: await options.presets.apply('isDocgenProviderEnabled', false),
   highlight: true,
   interactions: true,
@@ -342,10 +343,24 @@ export const resolvedReact = async (existing: any) => {
   }
 };
 
-export const managerEntries = async (existing: any) => {
+const noStoryDocs: StoryDocsProvider = { extract: async () => undefined };
+
+async function getPrintHoleModule(options: Options): Promise<string | undefined> {
+  const features = await options.presets.apply('features');
+  return features?.docgenServer && features.experimentalLiveServerSnippets
+    ? (await options.presets.apply('experimental_storyDocsProvider', noStoryDocs)).printHole
+    : undefined;
+}
+
+// The manager fills the Code panel itself, so it needs the renderer's hole printer too. The manager
+// is built once from its entries and cannot import a module later, which is why the printer module
+// is one of them.
+export const managerEntries = async (existing: any, options: Options) => {
+  const printHoleModule = await getPrintHoleModule(options);
   return [
     pathe.join(resolvePackageDir('storybook'), 'dist/core-server/presets/common-manager.js'),
     ...(existing || []),
+    ...(printHoleModule ? [printHoleModule] : []),
   ];
 };
 
@@ -403,9 +418,33 @@ export const services = async (_value: void, options: Options): Promise<void> =>
       storyIndex,
       git: {
         getRepoRoot: () => gitDiffProvider.getRepoRoot(),
-        getChangedFiles: () => gitDiffProvider.getChangedFiles(),
+        getChangedFiles: (since) => gitDiffProvider.getChangedFiles(since),
       },
       changeStatuses: { getAll: getSyncedStatuses },
+      // Real paths, because git reports the repo root as one; on Windows the cwd can differ in case.
+      storybookDirs: {
+        configDir: realpathSync.native(pathe.resolve(options.configDir)),
+        getStaticDirs: async () =>
+          ((await options.presets.apply('staticDirs')) ?? []).flatMap((staticDir) => {
+            try {
+              return [realpathSync.native(mapStaticDir(staticDir, options.configDir).staticPath)];
+            } catch {
+              // A missing directory throws here, and holds no changed files anyway.
+              return [];
+            }
+          }),
+        // The story index's own specifiers, so a file matches exactly when the index takes it in.
+        getStoriesMatcher: async () => {
+          const { specifiers, options: indexOptions } =
+            await options.presets.apply<StoryIndexGenerator>('storyIndexGenerator');
+          const workingDir = realpathSync.native(indexOptions.workingDir);
+          return (file) => {
+            const relativePath = pathe.relative(workingDir, file);
+            const importPath = relativePath.startsWith('.') ? relativePath : `./${relativePath}`;
+            return specifiers.some(({ importPathMatcher }) => importPathMatcher.test(importPath));
+          };
+        },
+      },
     })
   );
 
@@ -418,10 +457,7 @@ export const services = async (_value: void, options: Options): Promise<void> =>
   if (features?.docgenServer) {
     const [docgenDescriptors, storyDocsProvider] = await Promise.all([
       options.presets.apply<DocgenProviderDescriptor[]>('experimental_docgenProvider', []),
-      options.presets.apply<StoryDocsProvider>(
-        'experimental_storyDocsProvider',
-        async () => undefined
-      ),
+      options.presets.apply('experimental_storyDocsProvider', noStoryDocs),
     ]);
 
     // Docgen extraction runs in a long-lived worker so its CPU-bound TypeScript work never starves
@@ -435,11 +471,26 @@ export const services = async (_value: void, options: Options): Promise<void> =>
     if (docgenWorker) {
       registerDocgenService({
         getIndex,
-        docgenProvider: (input) => docgenWorker.extract(input.entry),
+        docgenProvider: (input) => docgenWorker.extract(input.entry, input.detail),
       });
       devServerSubscriptions.push(() =>
-        subscribeDocgenToModuleGraphChanges({ getIndex, workingDir: process.cwd() })
+        subscribeDocgenToModuleGraphChanges({
+          channel: options.channel,
+          getIndex,
+          workingDir: process.cwd(),
+        })
       );
+    }
+
+    // The server's `liveSnippet` query fills snippets for agents and tools, so it needs the
+    // renderer's hole printer too. Importing the module the manager bundles registers it here.
+    const printHoleModule = features.experimentalLiveServerSnippets
+      ? storyDocsProvider.printHole
+      : undefined;
+    if (printHoleModule) {
+      await import(pathToFileURL(printHoleModule).href).catch((error: unknown) => {
+        logger.warn(`Story snippets cannot follow the args on the server: ${String(error)}`);
+      });
     }
 
     // Story-docs registers whenever this block runs, docgen only when a worker is available, so
@@ -448,17 +499,21 @@ export const services = async (_value: void, options: Options): Promise<void> =>
     // these registrations cannot make the docs toolset throw — only fall back.
     registerStoryDocsService({
       getIndex,
-      storyDocsProvider,
+      storyDocsProvider: storyDocsProvider.extract,
+      liveSnippets: features.experimentalLiveServerSnippets,
     });
     devServerSubscriptions.push(() =>
-      subscribeStoryDocsToModuleGraphChanges({ getIndex, workingDir: process.cwd() })
+      subscribeStoryDocsToModuleGraphChanges({
+        channel: options.channel,
+        getIndex,
+        workingDir: process.cwd(),
+      })
     );
   }
 
   // Registration-based selection between the docgen services and the inline manifests, shared
   // with addon-mcp's composed local source so both read this Storybook the same way.
   const localDocsAccess = createLocalDocsAccess({
-    storyIndex,
     getManifests: () => loadManifests(options.presets),
   });
 

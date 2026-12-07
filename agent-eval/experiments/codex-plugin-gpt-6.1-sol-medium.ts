@@ -5,9 +5,10 @@ import {
   PLUGIN_STORYBOOK_EVALS,
 } from '../lib/experiment.ts';
 import {
+  commitSandboxBaseline,
   setupSandbox,
-  writeCodexInAppBrowserMock,
   writeCodexPluginSkills,
+  writeStorybookAgentInstructions,
 } from '../lib/templates.ts';
 
 const model = 'gpt-6.1-sol?reasoningEffort=medium';
@@ -24,6 +25,7 @@ export default {
   setup: async (sandbox) => {
     await setupSandbox(sandbox, { agent: 'codex', integration: 'plugin', model });
     await writeCodexPluginSkills(sandbox);
-    await writeCodexInAppBrowserMock(sandbox);
+    await writeStorybookAgentInstructions(sandbox);
+    await commitSandboxBaseline(sandbox);
   },
 } satisfies ExperimentConfig;
